@@ -268,10 +268,20 @@ export function withGovernance(options: MiddlewareOptions) {
     handler: T
   ) {
     return async (req: Request): Promise<Response> => {
-      const blocked = await middleware.guard(req);
-      if (blocked) return blocked;
-
       const result = await middleware.evaluate(req);
+      if (!result.allowed) {
+        return new Response(
+          JSON.stringify({
+            error: 'Request blocked by governance policy',
+            reason: result.reason,
+          }),
+          {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
+      }
+
       return handler(req, { userId: result.userId });
     };
   };
