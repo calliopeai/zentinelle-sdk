@@ -266,11 +266,20 @@ class ZentinelleClient:
             raise ValueError("agent_type is required")
 
         self.endpoint = (endpoint or self.DEFAULT_ENDPOINT).rstrip('/')
-        # Enforce HTTPS for security (API keys are transmitted in headers)
-        # Allow localhost/127.0.0.1 for local development
-        is_localhost = 'localhost' in self.endpoint or '127.0.0.1' in self.endpoint
-        if not self.endpoint.startswith('https://') and not is_localhost:
-            raise ValueError("endpoint must use HTTPS for security (localhost excepted)")
+        # Enforce HTTPS for external endpoints; allow HTTP only for parsed
+        # localhost/loopback or cluster-internal service hostnames (e.g. Docker/K8s).
+        from urllib.parse import urlparse
+        parsed = urlparse(self.endpoint)
+        host = (parsed.hostname or '').lower()
+        is_local_or_internal = (
+            host in ('localhost', '127.0.0.1', '::1')
+            or host.endswith('.svc')
+            or host.endswith('.svc.cluster.local')
+            or host.endswith('.local')
+            or ('.' not in host and bool(host))
+        )
+        if parsed.scheme != 'https' and not (parsed.scheme == 'http' and is_local_or_internal):
+            raise ValueError("endpoint must use HTTPS for security (localhost and cluster-internal hosts excepted)")
         self.api_key = api_key
         self.agent_type = agent_type
         self.agent_id = agent_id
@@ -528,8 +537,10 @@ class ZentinelleClient:
         self.agent_id = response['agent_id']
         self._registered = True
 
+        policy_fields = set(PolicyConfig.__dataclass_fields__.keys())
         policies = [
-            PolicyConfig(**p) for p in response.get('policies', [])
+            PolicyConfig(**{k: v for k, v in p.items() if k in policy_fields})
+            for p in response.get('policies', [])
         ]
 
         # Cache config and policies
@@ -588,8 +599,10 @@ class ZentinelleClient:
 
         response = self._get(f'/config/{self.agent_id}')
 
+        policy_fields = set(PolicyConfig.__dataclass_fields__.keys())
         policies = [
-            PolicyConfig(**p) for p in response.get('policies', [])
+            PolicyConfig(**{k: v for k, v in p.items() if k in policy_fields})
+            for p in response.get('policies', [])
         ]
 
         with self._cache_lock:
