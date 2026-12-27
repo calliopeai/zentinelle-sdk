@@ -90,3 +90,8 @@ dist/
 
 # Navegador graph DB
 .navegador/
+
+# Build artifacts
+csharp/**/obj/
+csharp/**/bin/
+java/target/
