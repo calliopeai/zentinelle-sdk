@@ -103,7 +103,9 @@ jobs:
           - dspy
           - google-adk
           - haystack
+          - langgraph
           - letta
+          - mcp
           - mistral-agents
           - openai-agents
           - pydantic-ai
