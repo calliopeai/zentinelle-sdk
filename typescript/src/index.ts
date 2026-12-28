@@ -36,6 +36,15 @@ export {
 
 export type {
   EvaluateResult,
+  ApprovalMetadata,
+  EnforcementInfo,
+  ApprovalStatus,
+  FunctionalContract,
+  AssertionCheckResult,
+  AssertionResult,
+  AssertOutcomeOptions,
+  Decision,
+  PolicyAction,
   PolicyConfig,
   RegisterResult,
   ConfigResult,

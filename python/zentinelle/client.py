@@ -13,6 +13,8 @@ from functools import wraps
 from ._version import __version__
 from .types import (
     EvaluateResult,
+    ApprovalStatus,
+    AssertionResult,
     PolicyConfig,
     RegisterResult,
     ConfigResult,
@@ -705,6 +707,25 @@ class ZentinelleClient:
         if not is_fail_open and 'allowed' not in response:
             raise ZentinelleError("Invalid response: missing required 'allowed' field")
 
+        enforcement = response.get('enforcement')
+        if not isinstance(enforcement, dict):
+            enforcement = None
+
+        approval = response.get('approval')
+        if not isinstance(approval, dict):
+            approval = None
+
+        decision = response.get('decision')
+        resolved_action = response.get('action') or (
+            enforcement.get('action') if enforcement else None
+        )
+        block_level = response.get('block_level') or (
+            enforcement.get('block_level') if enforcement else None
+        )
+        approval_request_id = response.get('approval_request_id') or (
+            approval.get('request_id') if approval else None
+        )
+
         return EvaluateResult(
             allowed=response.get('allowed', True) if is_fail_open else response['allowed'],
             reason=response.get('reason'),
@@ -712,6 +733,38 @@ class ZentinelleClient:
             warnings=response.get('warnings', []),
             context=response.get('context', {}),
             fail_open=is_fail_open,
+            decision=decision,
+            action=resolved_action,
+            block_level=block_level,
+            approval_request_id=approval_request_id,
+            approval=approval,
+            enforcement=enforcement,
+        )
+
+    def poll_approval(self, request_id: str) -> ApprovalStatus:
+        """
+        Poll the status of a held AHP approval request.
+
+        Args:
+            request_id: The approval request ID from EvaluateResult.approval_request_id
+
+        Returns:
+            ApprovalStatus with current status and optional approval_token
+
+        Raises:
+            ValueError: If request_id is empty
+        """
+        if not request_id or not isinstance(request_id, str):
+            raise ValueError("request_id is required")
+
+        response = self._get(f'/approvals/requests/{request_id}')
+        return ApprovalStatus(
+            request_id=response.get('request_id', request_id),
+            status=response.get('status', 'pending'),
+            expires_at=response.get('expires_at'),
+            approval_token=response.get('approval_token'),
+            approval_expires_at=response.get('approval_expires_at'),
+            reason=response.get('reason'),
         )
 
     def can_use_model(self, model: str, provider: str = 'openai') -> EvaluateResult:
@@ -740,13 +793,21 @@ class ZentinelleClient:
         Args:
             usage: ModelUsage object (use from_openai/from_anthropic helpers)
         """
-        self.emit('model_usage', {
+        payload: Dict[str, Any] = {
             'provider': usage.provider,
             'model': usage.model,
             'input_tokens': usage.input_tokens,
             'output_tokens': usage.output_tokens,
             'estimated_cost': usage.estimated_cost,
-        }, category=EventCategory.TELEMETRY.value)
+        }
+        if usage.cache_read_tokens is not None:
+            payload['cache_read_tokens'] = usage.cache_read_tokens
+        if usage.cache_write_tokens is not None:
+            payload['cache_write_tokens'] = usage.cache_write_tokens
+        if usage.reasoning_tokens is not None:
+            payload['reasoning_tokens'] = usage.reasoning_tokens
+
+        self.emit('model_usage', payload, category=EventCategory.TELEMETRY.value)
 
     # =========================================================================
     # Events
@@ -814,15 +875,26 @@ class ZentinelleClient:
         output_tokens: int,
         user_id: Optional[str] = None,
         duration_ms: Optional[int] = None,
+        cache_read_tokens: Optional[int] = None,
+        cache_write_tokens: Optional[int] = None,
+        reasoning_tokens: Optional[int] = None,
     ) -> None:
         """Emit a model request event."""
-        self.emit('model_request', {
+        payload: Dict[str, Any] = {
             'provider': provider,
             'model': model,
             'input_tokens': input_tokens,
             'output_tokens': output_tokens,
             'duration_ms': duration_ms,
-        }, category='telemetry', user_id=user_id)
+        }
+        if cache_read_tokens is not None:
+            payload['cache_read_tokens'] = cache_read_tokens
+        if cache_write_tokens is not None:
+            payload['cache_write_tokens'] = cache_write_tokens
+        if reasoning_tokens is not None:
+            payload['reasoning_tokens'] = reasoning_tokens
+
+        self.emit('model_request', payload, category='telemetry', user_id=user_id)
 
     def flush_events(self) -> Optional[EventsResult]:
         """Manually flush buffered events."""
@@ -917,6 +989,87 @@ class ZentinelleClient:
                 result = self.heartbeat()
                 if result and result.config_changed:
                     self.get_config(force_refresh=True)
+
+    # =========================================================================
+    # Functional Assertions
+    # =========================================================================
+
+    def assert_outcome(
+        self,
+        status: str,
+        contract: Optional[Dict[str, Any]] = None,
+        turns: Optional[int] = None,
+        cost_usd: Optional[float] = None,
+        tools_called: Optional[List[str]] = None,
+        errors: Optional[List[Any]] = None,
+        artifacts: Optional[List[str]] = None,
+        task_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> AssertionResult:
+        """
+        Record a task outcome and evaluate deterministic functional assertions.
+
+        Calls POST /effectiveness/assert on the Zentinelle server.
+
+        Args:
+            status: Task outcome status (e.g., 'completed', 'failed', 'abandoned')
+            contract: Optional functional contract dict (expected_status, max_turns,
+                max_cost_usd, must_call_tools, must_not_error, required_artifacts)
+            turns: Number of agent turns taken
+            cost_usd: Total cost in USD
+            tools_called: List of tool names invoked during the task
+            errors: List of errors encountered during the task
+            artifacts: List of produced artifact names/paths
+            task_id: Optional task identifier
+            session_id: Optional session identifier
+            user_id: Optional user identifier
+
+        Returns:
+            AssertionResult with overall pass/fail status and per-assertion details
+
+        Raises:
+            ValueError: If status is empty
+        """
+        if not status or not isinstance(status, str) or not status.strip():
+            raise ValueError("status is required")
+
+        payload: Dict[str, Any] = {'status': status}
+        if contract is not None:
+            payload['contract'] = contract
+        if turns is not None:
+            payload['turns'] = turns
+        if cost_usd is not None:
+            payload['cost_usd'] = cost_usd
+        if tools_called is not None:
+            payload['tools_called'] = tools_called
+        if errors is not None:
+            payload['errors'] = errors
+        if artifacts is not None:
+            payload['artifacts'] = artifacts
+        if task_id is not None:
+            payload['task_id'] = task_id
+        if session_id is not None:
+            payload['session_id'] = session_id
+        if user_id is not None:
+            payload['user_id'] = user_id
+
+        response = self._post('/effectiveness/assert', payload)
+        assertions = response.get('assertions')
+        if not isinstance(assertions, dict):
+            assertions = {}
+
+        return AssertionResult(
+            event_id=response.get('event_id', ''),
+            agent_id=response.get('agent_id', self.agent_id or ''),
+            status=response.get('status', status),
+            passed=bool(response.get('passed', assertions.get('all_passed', True))),
+            evaluated=int(assertions.get('evaluated', 0)),
+            passed_count=int(assertions.get('passed', 0)),
+            failed_count=int(assertions.get('failed', 0)),
+            results=list(assertions.get('results', [])),
+            assertions=assertions,
+        )
 
     # =========================================================================
     # Direct interaction logging
