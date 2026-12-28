@@ -54,6 +54,10 @@ from .client import (
 )
 from .types import (
     EvaluateResult,
+    ApprovalStatus,
+    AssertionResult,
+    Decision,
+    PolicyAction,
     PolicyConfig,
     RegisterResult,
     ConfigResult,
@@ -76,6 +80,10 @@ __all__ = [
     'CircuitBreaker',
     # Types
     'EvaluateResult',
+    'ApprovalStatus',
+    'AssertionResult',
+    'Decision',
+    'PolicyAction',
     'PolicyConfig',
     'RegisterResult',
     'ConfigResult',

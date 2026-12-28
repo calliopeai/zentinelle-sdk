@@ -484,6 +484,203 @@ describe('ZentinelleClient', () => {
         }),
       );
     });
+
+    it('should parse v2 unified 7-action model and AHP approval metadata on evaluate', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({
+          allowed: false,
+          decision: 'ask',
+          reason: 'Human approval required',
+          policies_evaluated: [{ name: 'Shell Gate', type: 'human_oversight', passed: false }],
+          warnings: ['held'],
+          context: { tool: 'bash' },
+          enforcement: {
+            action: 'require_approval',
+            block_level: 'tool_call',
+            fallback_chain: ['block'],
+          },
+          approval: {
+            request_id: 'req-uuid-1234',
+            status: 'pending',
+            expires_at: '2026-12-28T08:00:00Z',
+            timeout_seconds: 300,
+          },
+        }), { status: 200 }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      client = new ZentinelleClient({
+        apiKey: 'sk_agent_runtime_123',
+        agentType: 'test',
+        agentId: 'sdk-agent-001',
+        autoFlush: false,
+        autoHeartbeat: false,
+      });
+
+      const result = await client.evaluate('tool_call', { context: { tool: 'bash' } });
+
+      expect(result.allowed).toBe(false);
+      expect(result.decision).toBe('ask');
+      expect(result.action).toBe('require_approval');
+      expect(result.blockLevel).toBe('tool_call');
+      expect(result.approvalRequestId).toBe('req-uuid-1234');
+      expect(result.approval?.request_id).toBe('req-uuid-1234');
+      expect(result.enforcement?.action).toBe('require_approval');
+    });
+
+    it('should poll approval status via GET /approvals/requests/{requestId}', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({
+          request_id: 'req-uuid-1234',
+          status: 'approved',
+          expires_at: '2026-12-28T08:00:00Z',
+          approval_token: 'signed-tok-xyz',
+          approval_expires_at: '2026-12-28T08:05:00Z',
+        }), { status: 200 }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      client = new ZentinelleClient({
+        apiKey: 'sk_agent_runtime_123',
+        agentType: 'test',
+        agentId: 'sdk-agent-001',
+        autoFlush: false,
+        autoHeartbeat: false,
+      });
+
+      const status = await client.pollApproval('req-uuid-1234');
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://api.zentinelle.ai/api/zentinelle/v1/approvals/requests/req-uuid-1234',
+        expect.objectContaining({ method: 'GET' }),
+      );
+      expect(status.requestId).toBe('req-uuid-1234');
+      expect(status.status).toBe('approved');
+      expect(status.approvalToken).toBe('signed-tok-xyz');
+      expect(status.approvalExpiresAt).toBe('2026-12-28T08:05:00Z');
+    });
+
+    it('should serialize cache and reasoning tokens as snake_case on the wire', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ accepted: 2, batch_id: 'batch-1' }), { status: 200 }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      client = new ZentinelleClient({
+        apiKey: 'sk_agent_runtime_123',
+        agentType: 'test',
+        agentId: 'sdk-agent-001',
+        autoFlush: false,
+        autoHeartbeat: false,
+      });
+
+      client.trackUsage({
+        provider: 'anthropic',
+        model: 'claude-sonnet-4',
+        inputTokens: 1000,
+        outputTokens: 200,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 150,
+        reasoningTokens: 50,
+      });
+      client.emitModelRequest({
+        provider: 'openai',
+        model: 'o3-mini',
+        inputTokens: 500,
+        outputTokens: 300,
+        cacheReadTokens: 400,
+        reasoningTokens: 220,
+      });
+
+      await client.flushEvents();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const sentBody = JSON.parse(fetchMock.mock.calls[0][1].body as string);
+      expect(sentBody.events).toHaveLength(2);
+      expect(sentBody.events[0].payload).toMatchObject({
+        provider: 'anthropic',
+        input_tokens: 1000,
+        output_tokens: 200,
+        cache_read_tokens: 800,
+        cache_write_tokens: 150,
+        reasoning_tokens: 50,
+      });
+      expect(sentBody.events[1].payload).toMatchObject({
+        provider: 'openai',
+        input_tokens: 500,
+        output_tokens: 300,
+        cache_read_tokens: 400,
+        reasoning_tokens: 220,
+      });
+    });
+
+    it('should evaluate functional assertions via POST /effectiveness/assert', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({
+          event_id: 'evt-789',
+          agent_id: 'sdk-agent-001',
+          status: 'completed',
+          passed: true,
+          assertions: {
+            evaluated: 2,
+            passed: 2,
+            failed: 0,
+            all_passed: true,
+            results: [
+              { assertion: 'expected_status', passed: true, expected: 'completed', actual: 'completed' },
+              { assertion: 'max_turns', passed: true, expected: '<= 5', actual: 3 },
+            ],
+          },
+        }), { status: 201 }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      client = new ZentinelleClient({
+        apiKey: 'sk_agent_runtime_123',
+        agentType: 'test',
+        agentId: 'sdk-agent-001',
+        autoFlush: false,
+        autoHeartbeat: false,
+      });
+
+      const result = await client.assertOutcome({
+        status: 'completed',
+        contract: { expected_status: 'completed', max_turns: 5 },
+        turns: 3,
+        costUsd: 0.05,
+        toolsCalled: ['search'],
+        errors: [],
+        artifacts: ['out.json'],
+        taskId: 'task-1',
+        sessionId: 'sess-1',
+        userId: 'user-1',
+      });
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://api.zentinelle.ai/api/zentinelle/v1/effectiveness/assert',
+        expect.objectContaining({ method: 'POST' }),
+      );
+      const sentBody = JSON.parse(fetchMock.mock.calls[0][1].body as string);
+      expect(sentBody).toEqual({
+        status: 'completed',
+        contract: { expected_status: 'completed', max_turns: 5 },
+        turns: 3,
+        cost_usd: 0.05,
+        tools_called: ['search'],
+        errors: [],
+        artifacts: ['out.json'],
+        task_id: 'task-1',
+        session_id: 'sess-1',
+        user_id: 'user-1',
+      });
+      expect(result.eventId).toBe('evt-789');
+      expect(result.agentId).toBe('sdk-agent-001');
+      expect(result.passed).toBe(true);
+      expect(result.evaluated).toBe(2);
+      expect(result.passedCount).toBe(2);
+      expect(result.failedCount).toBe(0);
+      expect(result.results).toHaveLength(2);
+    });
   });
 });
 

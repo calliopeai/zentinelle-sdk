@@ -19,6 +19,91 @@ export type Enforcement = 'enforce' | 'warn' | 'log' | 'disabled';
 
 export type EventCategory = 'telemetry' | 'audit' | 'alert' | 'compliance';
 
+export type Decision = 'allow' | 'deny' | 'ask' | 'pending_approval';
+
+export type PolicyAction =
+  | 'log'
+  | 'alert'
+  | 'warn'
+  | 'steer'
+  | 'redact'
+  | 'require_approval'
+  | 'block';
+
+export interface ApprovalMetadata {
+  request_id: string;
+  status: string;
+  expires_at?: string;
+  timeout_seconds?: number;
+  [key: string]: unknown;
+}
+
+export interface EnforcementInfo {
+  action?: PolicyAction;
+  block_level?: string;
+  fallback_chain?: string[];
+  steer_message?: string;
+  escalation?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface ApprovalStatus {
+  requestId: string;
+  status: 'pending' | 'approved' | 'denied' | 'expired' | string;
+  expiresAt?: string;
+  approvalToken?: string;
+  approvalExpiresAt?: string;
+  reason?: string;
+}
+
+export interface FunctionalContract {
+  expected_status?: string;
+  max_turns?: number;
+  max_cost_usd?: number;
+  must_call_tools?: string[];
+  must_not_error?: boolean;
+  required_artifacts?: string[];
+  [key: string]: unknown;
+}
+
+export interface AssertionCheckResult {
+  assertion: string;
+  passed: boolean;
+  expected?: unknown;
+  actual?: unknown;
+}
+
+export interface AssertionResult {
+  eventId: string;
+  agentId: string;
+  status: string;
+  passed: boolean;
+  evaluated: number;
+  passedCount: number;
+  failedCount: number;
+  results: AssertionCheckResult[];
+  assertions: {
+    evaluated: number;
+    passed: number;
+    failed: number;
+    all_passed: boolean;
+    results: AssertionCheckResult[];
+  };
+}
+
+export interface AssertOutcomeOptions {
+  status: string;
+  contract?: FunctionalContract;
+  turns?: number;
+  costUsd?: number;
+  toolsCalled?: string[];
+  errors?: unknown[];
+  artifacts?: string[];
+  taskId?: string;
+  sessionId?: string;
+  userId?: string;
+}
+
 export interface PolicyConfig {
   id: string;
   name: string;
@@ -41,6 +126,12 @@ export interface EvaluateResult {
   context: Record<string, unknown>;
   /** Indicates if this result was returned due to fail-open mode (service unavailable) */
   failOpen?: boolean;
+  decision?: Decision;
+  action?: PolicyAction;
+  blockLevel?: string;
+  approvalRequestId?: string;
+  approval?: ApprovalMetadata;
+  enforcement?: EnforcementInfo;
 }
 
 export interface RegisterResult {
@@ -80,6 +171,9 @@ export interface ModelUsage {
   inputTokens: number;
   outputTokens: number;
   estimatedCost?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
 }
 
 export interface Event {

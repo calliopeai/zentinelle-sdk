@@ -13,6 +13,14 @@ import {
 import { RetryConfig, CircuitBreaker } from './resilience';
 import type {
   EvaluateResult,
+  ApprovalMetadata,
+  EnforcementInfo,
+  ApprovalStatus,
+  AssertionCheckResult,
+  AssertionResult,
+  AssertOutcomeOptions,
+  Decision,
+  PolicyAction,
   PolicyConfig,
   RegisterResult,
   ConfigResult,
@@ -458,6 +466,12 @@ export class ZentinelleClient {
       warnings?: string[];
       context?: Record<string, unknown>;
       fail_open?: boolean;
+      decision?: Decision;
+      action?: PolicyAction;
+      block_level?: string;
+      approval_request_id?: string;
+      approval?: ApprovalMetadata;
+      enforcement?: EnforcementInfo;
     }>('POST', '/evaluate', {
       agent_id: this.agentId,
       action,
@@ -471,6 +485,13 @@ export class ZentinelleClient {
       throw new ZentinelleError('Invalid response: missing required "allowed" field');
     }
 
+    const enforcement = response.enforcement && typeof response.enforcement === 'object'
+      ? response.enforcement
+      : undefined;
+    const approval = response.approval && typeof response.approval === 'object'
+      ? response.approval
+      : undefined;
+
     return {
       allowed: response.allowed,
       reason: response.reason,
@@ -478,6 +499,39 @@ export class ZentinelleClient {
       warnings: response.warnings ?? [],
       context: response.context ?? {},
       failOpen: response.fail_open ?? false,
+      decision: response.decision,
+      action: response.action ?? enforcement?.action,
+      blockLevel: response.block_level ?? enforcement?.block_level,
+      approvalRequestId: response.approval_request_id ?? approval?.request_id,
+      approval,
+      enforcement,
+    };
+  }
+
+  /**
+   * Poll the status of a held AHP approval request.
+   */
+  async pollApproval(requestId: string): Promise<ApprovalStatus> {
+    if (!requestId) {
+      throw new Error('requestId is required');
+    }
+
+    const response = await this.request<{
+      request_id?: string;
+      status?: string;
+      expires_at?: string;
+      approval_token?: string;
+      approval_expires_at?: string;
+      reason?: string;
+    }>('GET', `/approvals/requests/${encodeURIComponent(requestId)}`);
+
+    return {
+      requestId: response.request_id ?? requestId,
+      status: response.status ?? 'pending',
+      expiresAt: response.expires_at,
+      approvalToken: response.approval_token,
+      approvalExpiresAt: response.approval_expires_at,
+      reason: response.reason,
     };
   }
 
@@ -499,13 +553,23 @@ export class ZentinelleClient {
   // ===========================================================================
 
   trackUsage(usage: ModelUsage): void {
-    this.emit('model_usage', {
+    const payload: Record<string, unknown> = {
       provider: usage.provider,
       model: usage.model,
       input_tokens: usage.inputTokens,
       output_tokens: usage.outputTokens,
       estimated_cost: usage.estimatedCost,
-    });
+    };
+    if (usage.cacheReadTokens !== undefined) {
+      payload.cache_read_tokens = usage.cacheReadTokens;
+    }
+    if (usage.cacheWriteTokens !== undefined) {
+      payload.cache_write_tokens = usage.cacheWriteTokens;
+    }
+    if (usage.reasoningTokens !== undefined) {
+      payload.reasoning_tokens = usage.reasoningTokens;
+    }
+    this.emit('model_usage', payload);
   }
 
   // ===========================================================================
@@ -569,14 +633,27 @@ export class ZentinelleClient {
     outputTokens: number;
     userId?: string;
     durationMs?: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    reasoningTokens?: number;
   }): void {
-    this.emit('model_request', {
+    const payload: Record<string, unknown> = {
       provider: options.provider,
       model: options.model,
       input_tokens: options.inputTokens,
       output_tokens: options.outputTokens,
       duration_ms: options.durationMs,
-    }, {
+    };
+    if (options.cacheReadTokens !== undefined) {
+      payload.cache_read_tokens = options.cacheReadTokens;
+    }
+    if (options.cacheWriteTokens !== undefined) {
+      payload.cache_write_tokens = options.cacheWriteTokens;
+    }
+    if (options.reasoningTokens !== undefined) {
+      payload.reasoning_tokens = options.reasoningTokens;
+    }
+    this.emit('model_request', payload, {
       category: 'telemetry',
       userId: options.userId,
     });
@@ -655,6 +732,78 @@ export class ZentinelleClient {
       console.debug('[Zentinelle] Heartbeat failed:', error instanceof Error ? error.message : String(error));
       return null;
     }
+  }
+
+  // ===========================================================================
+  // Functional Assertions
+  // ===========================================================================
+
+  /**
+   * Record a task outcome and evaluate deterministic functional assertions.
+   * Calls POST /effectiveness/assert.
+   */
+  async assertOutcome(options: AssertOutcomeOptions): Promise<AssertionResult>;
+  async assertOutcome(
+    status: string,
+    options?: Omit<AssertOutcomeOptions, 'status'>
+  ): Promise<AssertionResult>;
+  async assertOutcome(
+    statusOrOptions: string | AssertOutcomeOptions,
+    maybeOptions?: Omit<AssertOutcomeOptions, 'status'>
+  ): Promise<AssertionResult> {
+    const opts: AssertOutcomeOptions = typeof statusOrOptions === 'string'
+      ? { status: statusOrOptions, ...maybeOptions }
+      : statusOrOptions;
+
+    if (!opts.status || !opts.status.trim()) {
+      throw new Error('status is required');
+    }
+
+    const payload: Record<string, unknown> = { status: opts.status };
+    if (opts.contract !== undefined) payload.contract = opts.contract;
+    if (opts.turns !== undefined) payload.turns = opts.turns;
+    if (opts.costUsd !== undefined) payload.cost_usd = opts.costUsd;
+    if (opts.toolsCalled !== undefined) payload.tools_called = opts.toolsCalled;
+    if (opts.errors !== undefined) payload.errors = opts.errors;
+    if (opts.artifacts !== undefined) payload.artifacts = opts.artifacts;
+    if (opts.taskId !== undefined) payload.task_id = opts.taskId;
+    if (opts.sessionId !== undefined) payload.session_id = opts.sessionId;
+    if (opts.userId !== undefined) payload.user_id = opts.userId;
+
+    const response = await this.request<{
+      event_id?: string;
+      agent_id?: string;
+      status?: string;
+      passed?: boolean;
+      assertions?: {
+        evaluated?: number;
+        passed?: number;
+        failed?: number;
+        all_passed?: boolean;
+        results?: AssertionCheckResult[];
+      };
+    }>('POST', '/effectiveness/assert', payload);
+
+    const rawAssertions = response.assertions ?? {};
+    const normalizedAssertions = {
+      evaluated: rawAssertions.evaluated ?? 0,
+      passed: rawAssertions.passed ?? 0,
+      failed: rawAssertions.failed ?? 0,
+      all_passed: rawAssertions.all_passed ?? response.passed ?? true,
+      results: rawAssertions.results ?? [],
+    };
+
+    return {
+      eventId: response.event_id ?? '',
+      agentId: response.agent_id ?? this.agentId ?? '',
+      status: response.status ?? opts.status,
+      passed: response.passed ?? normalizedAssertions.all_passed,
+      evaluated: normalizedAssertions.evaluated,
+      passedCount: normalizedAssertions.passed,
+      failedCount: normalizedAssertions.failed,
+      results: normalizedAssertions.results,
+      assertions: normalizedAssertions,
+    };
   }
 
   // ===========================================================================
