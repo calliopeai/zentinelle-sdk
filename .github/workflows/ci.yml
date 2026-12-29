@@ -99,6 +99,7 @@ jobs:
       matrix:
         plugin:
           - agno
+          - anthropic_agents
           - bee-agent
           - dspy
           - google-adk
@@ -110,6 +111,7 @@ jobs:
           - openai-agents
           - pydantic-ai
           - smolagents
+          - strands
     steps:
       - uses: actions/checkout@v7
 
